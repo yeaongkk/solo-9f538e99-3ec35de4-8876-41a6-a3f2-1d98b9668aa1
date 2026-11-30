@@ -1,0 +1,39 @@
+services:
+  receiver-old:
+    build: .
+    command: ["python", "-m", "receiver.server"]
+    environment:
+      RECEIVER_NAME: receiver-old
+      DATA_PORT: "9001"
+      CONTROL_PORT: "19001"
+      # Slows archiving so the GOAWAY drill gets a natural processed /
+      # not-processed split among concurrent streams. Set to 0 to disable.
+      ARCHIVE_PROCESS_DELAY_MS: "150"
+    ports:
+      - "19001:19001"   # drill control + stats
+
+  receiver-new:
+    build: .
+    command: ["python", "-m", "receiver.server"]
+    environment:
+      RECEIVER_NAME: receiver-new
+      DATA_PORT: "9002"
+      CONTROL_PORT: "19002"
+      ARCHIVE_PROCESS_DELAY_MS: "0"
+    ports:
+      - "19002:19002"
+
+  gateway:
+    build: .
+    command: ["python", "-m", "gateway.app"]
+    environment:
+      ENDPOINTS: receiver-old@receiver-old:9001,receiver-new@receiver-new:9002
+      CONTROL_URLS: receiver-old=http://receiver-old:19001,receiver-new=http://receiver-new:19002
+      STAGING_CAP_BYTES: "65536"
+      MAX_DOC_BYTES: "8192"
+      PORT: "8000"
+    ports:
+      - "8000:8000"
+    depends_on:
+      - receiver-old
+      - receiver-new

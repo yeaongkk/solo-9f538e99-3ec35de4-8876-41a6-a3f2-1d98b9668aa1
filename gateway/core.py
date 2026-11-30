@@ -22,11 +22,20 @@ import asyncio
 import hashlib
 import json
 import logging
+from contextlib import suppress
 from dataclasses import dataclass, field
 
 from .h2client import H2ClientConnection
 
 log = logging.getLogger("gateway.core")
+
+
+class GatewayClosed(Exception):
+    """The core was shut down before the package could be admitted."""
+
+
+class GatewayUnavailable(RuntimeError):
+    """No receiver endpoint is left (all drilled / failed over)."""
 
 
 @dataclass
@@ -64,22 +73,31 @@ class PackageRecord:
 
 class GatewayCore:
     def __init__(self, endpoints: list[tuple[str, str, int]],
-                 staging_cap_bytes: int):
+                 staging_cap_bytes: int, entry: str = "regular"):
         if not endpoints:
             raise ValueError("at least one endpoint required")
         self.endpoints = endpoints
         self.endpoint_index = 0
         self.cap = staging_cap_bytes
+        # Upload entry label sent to the receivers as `x-entry`; the
+        # receivers count archives separately per entry. "regular" is the
+        # baseline entry, a drill round uses its round id.
+        self.entry = entry
 
         self.staged_bytes = 0
         self.peak_bytes = 0
         self._cond = asyncio.Condition()
+        # Bytes of `cap` already reserved for other entries (e.g. a drill
+        # round's own quota). Regular admissions must leave them free so the
+        # two entries never wait on each other's bodies.
+        self._reserved = 0
 
         self.active: H2ClientConnection | None = None
         self.conns: list[H2ClientConnection] = []
         self._active_ready = asyncio.Event()
         self._failover_task: asyncio.Task | None = None
         self._pending_retransmit: list[PackageRecord] = []
+        self.closed = False
 
         self.records: dict[int, PackageRecord] = {}
         self._seq = 0
@@ -93,22 +111,74 @@ class GatewayCore:
         name, host, port = self.endpoints[self.endpoint_index]
         conn = H2ClientConnection(
             self, name, host, port, self.endpoint_index,
-            is_final_endpoint=(self.endpoint_index == len(self.endpoints) - 1))
-        await conn.connect()
+            is_final_endpoint=(self.endpoint_index == len(self.endpoints) - 1),
+            entry=self.entry)
+        try:
+            await conn.connect()
+        except BaseException:
+            # Half-open resources must not leak when startup fails.
+            await conn.close()
+            raise
         self.conns.append(conn)
         self.active = conn
         self._active_ready.set()
 
-    async def close(self):
-        for conn in self.conns:
+    async def close(self, settle_inflight: bool = True):
+        """Tear down every resource of this core: failover task, h2
+        connections/readers, staged quota and pending waiters.
+
+        With `settle_inflight`, every accepted package that has not resolved
+        yet is settled first: never streamed -> cancelled; a stream was
+        opened but no receipt arrived -> unknown. Callers are never left
+        hanging, and `close()` returns only when the tasks/listeners are
+        really gone.
+        """
+        self.closed = True
+        async with self._cond:
+            self._cond.notify_all()
+
+        if self._failover_task is not None and not self._failover_task.done():
+            self._failover_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._failover_task
+        self._failover_task = None
+
+        if settle_inflight:
+            for rec in list(self.records.values()):
+                if rec.future.done():
+                    continue
+                if rec.state == "queued":
+                    self._mark_cancelled(rec, "gateway shut down before send")
+                else:
+                    self._resolve_unknown(
+                        rec, "gateway shut down before receipt")
+        self._pending_retransmit.clear()
+
+        for conn in list(self.conns):
+            conn.streams.clear()
             await conn.close()
+        self.conns.clear()
+        self.active = None
+        self._active_ready.set()   # release any waiter; they see `closed`
+        self.staged_bytes = 0
+        async with self._cond:
+            self._cond.notify_all()
+
+    @property
+    def usable(self) -> bool:
+        return not self.closed and not self.exhausted
 
     async def reset(self):
         """Drill aid: drop all connections, resolve everything in flight as
         unknown, forget the ledger/peak, and reconnect to the first endpoint.
         """
+        if self.closed:
+            raise GatewayClosed("gateway is shut down")
         if self._failover_task is not None and not self._failover_task.done():
             self._failover_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._failover_task
+        self._failover_task = None
         for rec in self._pending_retransmit:
             self._resolve_unknown(rec, "gateway reset")
         self._pending_retransmit.clear()
@@ -126,20 +196,44 @@ class GatewayCore:
         self._seq = 0
         self.staged_bytes = 0
         self.peak_bytes = 0
+        self._reserved = 0
         async with self._cond:
             self._cond.notify_all()
         await self._connect_current()
 
-    # ------------------------------------------------------------- staging
     async def _stage(self, rec: PackageRecord):
         async with self._cond:
-            while self.staged_bytes + rec.size > self.cap:
+            while True:
+                if self.closed:
+                    raise GatewayClosed("gateway is shut down")
+                if self.staged_bytes + rec.size + self._reserved <= self.cap:
+                    break
                 # Temporarily insufficient quota: new packages wait here.
                 await self._cond.wait()
             self.staged_bytes += rec.size
             rec.staged = True
             if self.staged_bytes > self.peak_bytes:
                 self.peak_bytes = self.staged_bytes
+
+    # ---------------------------------------------------- shared quota pool
+    async def reserve_quota(self, size: int):
+        """Lazily hand part of this entry's cap to another entry (a drill
+        round). Waits until in-flight bodies are released if needed.
+        """
+        async with self._cond:
+            while (not self.closed
+                   and self.staged_bytes + self._reserved + size > self.cap):
+                await self._cond.wait()
+            if self.closed:
+                raise GatewayClosed("gateway is shut down")
+            self._reserved += size
+            log.info("%s reserved %d staging bytes (reserved=%d)",
+                     self.entry, size, self._reserved)
+
+    async def release_quota(self, size: int):
+        async with self._cond:
+            self._reserved = max(0, self._reserved - size)
+            self._cond.notify_all()
 
     def _release(self, rec: PackageRecord):
         if rec.staged:
@@ -153,15 +247,18 @@ class GatewayCore:
 
     # -------------------------------------------------------------- submit
     async def submit(self, doc_id: str, body: bytes) -> dict:
-        self._seq += 1
-        rec = PackageRecord(
-            seq=self._seq, doc_id=doc_id, body=body,
-            future=asyncio.get_event_loop().create_future(),
-            size=len(body), sha256=hashlib.sha256(body).hexdigest())
-        self.records[rec.seq] = rec
+        async with self._cond:
+            if self.closed:
+                raise GatewayClosed("gateway is shut down")
+            self._seq += 1
+            rec = PackageRecord(
+                seq=self._seq, doc_id=doc_id, body=body,
+                future=asyncio.get_running_loop().create_future(),
+                size=len(body), sha256=hashlib.sha256(body).hexdigest())
+            self.records[rec.seq] = rec
 
-        await self._stage(rec)
         try:
+            await self._stage(rec)
             while True:
                 conn = await self._wait_active()
                 try:
@@ -174,21 +271,30 @@ class GatewayCore:
             rec.state = "inflight"
             rec.endpoint = conn.endpoint_name
             if conn.is_final_endpoint:
-                # Final attempt sent: no retransmission will ever happen,
-                # so the body no longer needs to be retained.
+                # No retransmission will ever happen, so the body no longer
+                # needs to be retained.
                 self._release(rec)
+            return await rec.future
+        except GatewayClosed:
+            # Shut down before a stream could be opened -> cancelled.
+            self._mark_cancelled(rec, "gateway shut down before send")
+            return self._result(rec)
+        except GatewayUnavailable:
+            raise
         except Exception as exc:
             self._release(rec)
             rec.state = "unknown"
             rec.note = f"send failed: {exc}"
             if not rec.future.done():
                 rec.future.set_result(self._result(rec))
-        return await rec.future
+            return rec.future.result()
 
     async def _wait_active(self) -> H2ClientConnection:
         while True:
+            if self.closed:
+                raise GatewayClosed("gateway is shut down")
             if self.exhausted:
-                raise RuntimeError("no receiver endpoint available")
+                raise GatewayUnavailable("no receiver endpoint available")
             conn = self.active
             if conn is not None and conn.usable:
                 return conn
@@ -201,6 +307,8 @@ class GatewayCore:
     async def _failover(self):
         conn = self.active
         if conn is None or not conn.usable:
+            if self.closed:
+                return
             if self.endpoint_index + 1 >= len(self.endpoints):
                 # Nowhere to fail over to: queued retransmissions -> unknown.
                 for rec in self._pending_retransmit:
@@ -210,10 +318,23 @@ class GatewayCore:
                 self._active_ready.set()
                 return
             self.endpoint_index += 1
-            await self._connect_current()
+            try:
+                await self._connect_current()
+            except Exception as exc:
+                log.warning("connect to next endpoint failed: %s", exc)
+                self.exhausted = True
+                for rec in self._pending_retransmit:
+                    self._resolve_unknown(rec, f"next endpoint unreachable: {exc}")
+                self._pending_retransmit.clear()
+                self._active_ready.set()
+                return
             conn = self.active
         pending, self._pending_retransmit = self._pending_retransmit, []
         for rec in pending:
+            if self.closed:
+                # Never (re)streamed on this new connection -> cancelled.
+                self._mark_cancelled(rec, "gateway shut down before resend")
+                continue
             try:
                 await conn.send_package(rec)
                 rec.state = "inflight"
@@ -287,6 +408,14 @@ class GatewayCore:
                 self._failover_task = asyncio.create_task(self._failover())
 
     # -------------------------------------------------------------- resolve
+    def _mark_cancelled(self, rec: PackageRecord, note: str):
+        """Never streamed, so nothing can be archived: a clean cancel."""
+        rec.state = "cancelled"
+        rec.note = note
+        self._release(rec)
+        if not rec.future.done():
+            rec.future.set_result(self._result(rec))
+
     def _resolve_unknown(self, rec: PackageRecord, note: str):
         rec.state = "unknown"
         rec.note = note
@@ -318,6 +447,7 @@ class GatewayCore:
             "staging": {
                 "current_bytes": self.staged_bytes,
                 "peak_bytes": self.peak_bytes,
+                "reserved_bytes": self._reserved,
                 "cap_bytes": self.cap,
             },
             "active_endpoint": (self.active.endpoint_name

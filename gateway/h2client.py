@@ -21,13 +21,15 @@ log = logging.getLogger("gateway.h2client")
 
 class H2ClientConnection:
     def __init__(self, core, endpoint_name: str, host: str, port: int,
-                 endpoint_index: int, is_final_endpoint: bool):
+                 endpoint_index: int, is_final_endpoint: bool,
+                 entry: str = "regular"):
         self.core = core
         self.endpoint_name = endpoint_name
         self.host = host
         self.port = port
         self.endpoint_index = endpoint_index
         self.is_final_endpoint = is_final_endpoint
+        self.entry = entry
 
         self.conn: h2.connection.H2Connection | None = None
         self.reader: asyncio.StreamReader | None = None
@@ -82,6 +84,7 @@ class H2ClientConnection:
                 (":path", "/archive"),
                 (":authority", f"{self.host}:{self.port}"),
                 ("x-doc-id", rec.doc_id),
+                ("x-entry", self.entry),
                 ("content-length", str(len(body))),
             ]
             self.conn.send_headers(sid, headers, end_stream=(len(body) == 0))
@@ -171,8 +174,25 @@ class H2ClientConnection:
             self.core.on_disconnect(self)
 
     async def close(self):
-        try:
-            if self.writer is not None:
+        """Close the connection and wait for its reader task to finish."""
+        self.closed = True
+        if self.writer is not None:
+            try:
                 self.writer.close()
-        except ConnectionError:
-            pass
+            except (ConnectionError, RuntimeError):
+                pass
+        task, self._reader_task = self._reader_task, None
+        if task is not None and not task.done():
+            task.cancel()
+        if task is not None:
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:  # pragma: no cover - defensive
+                log.debug("reader task ended with %s", exc)
+        if self.writer is not None:
+            try:
+                await self.writer.wait_closed()
+            except (ConnectionError, asyncio.CancelledError, RuntimeError):
+                pass

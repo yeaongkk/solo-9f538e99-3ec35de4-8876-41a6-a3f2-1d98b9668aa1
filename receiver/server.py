@@ -62,8 +62,10 @@ class ArchiveReceiver:
         self.withhold = False
         self.pending_receipts: list[tuple[ConnState, int, bytes]] = []
         self.connections: set[ConnState] = set()
+        self.connection_tasks: set[asyncio.Task] = set()
         self._queue: asyncio.Queue = asyncio.Queue()
         self._worker_task: asyncio.Task | None = None
+        self.shutdown_done = False
 
     # ------------------------------------------------------------------ util
     def _record_archive(self, doc_id: str, body: bytes) -> dict:
@@ -138,6 +140,9 @@ class ArchiveReceiver:
     # ------------------------------------------------------------ h2c server
     async def handle_connection(self, reader: asyncio.StreamReader,
                                 writer: asyncio.StreamWriter):
+        task = asyncio.current_task()
+        if task is not None:
+            self.connection_tasks.add(task)
         config = h2.config.H2Configuration(client_side=False,
                                            header_encoding="utf-8")
         conn = h2.connection.H2Connection(config=config)
@@ -173,8 +178,11 @@ class ArchiveReceiver:
                                      if p[0] is not state]
             try:
                 writer.close()
-            except ConnectionError:
+                await writer.wait_closed()
+            except (ConnectionError, asyncio.CancelledError):
                 pass
+            if task is not None:
+                self.connection_tasks.discard(task)
             log.info("[%s] connection closed %s", self.name, state.label())
 
     def _on_event(self, state: ConnState, event):
@@ -273,6 +281,44 @@ class ArchiveReceiver:
         for state in list(self.connections):
             state.max_processed = 0
             state.goaway_last = None
+
+    async def shutdown(self):
+        """Stop the worker and every live connection; wait until all
+        connection-handler tasks have finished. Idempotent.
+        """
+        if self.shutdown_done:
+            return
+        self.shutdown_done = True
+        # 1. Abort connections so readers/handlers wake up and exit.
+        for state in list(self.connections):
+            try:
+                state.writer.transport.abort()
+            except (ConnectionError, RuntimeError):
+                pass
+        # 2. Cancel any handler still alive (e.g. mid-await).
+        me = asyncio.current_task()
+        for task in list(self.connection_tasks):
+            if task is not me and not task.done():
+                task.cancel()
+        for task in list(self.connection_tasks):
+            try:
+                await asyncio.wait_for(asyncio.shield(task), 5)
+            except (asyncio.CancelledError, asyncio.TimeoutError,
+                    ConnectionError):
+                pass
+        self.connection_tasks.clear()
+        self.connections.clear()
+        # 3. Stop the archive worker.
+        if self._worker_task is not None:
+            self._queue.put_nowait(None)
+            try:
+                await asyncio.wait_for(self._worker_task, 5)
+            except (asyncio.CancelledError, asyncio.TimeoutError):
+                self._worker_task.cancel()
+            self._worker_task = None
+        while not self._queue.empty():
+            self._queue.get_nowait()
+        self.pending_receipts.clear()
 
     def stats(self) -> dict:
         return {
